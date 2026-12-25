@@ -1,0 +1,23 @@
+{
+  "min_score": 7,
+  "symbols": {
+    "GC=F": "Gold Futures",
+    "SI=F": "Silver Futures",
+    "EURUSD=X": "EUR/USD",
+    "GBPUSD=X": "GBP/USD",
+    "JPY=X": "USD/JPY",
+    "AUDUSD=X": "AUD/USD",
+    "NQ=F": "Nasdaq Futures",
+    "ES=F": "S&P 500 Futures",
+    "YM=F": "Dow Futures",
+    "BTC-USD": "Bitcoin",
+    "ETH-USD": "Ethereum",
+    "SOL-USD": "Solana",
+    "BNB-USD": "BNB",
+    "XRP-USD": "XRP",
+    "ADA-USD": "Cardano",
+    "DOGE-USD": "Dogecoin",
+    "LTC-USD": "Litecoin",
+    "GRAM-USD": "GRAM (availability must be verified)"
+  }
+}
