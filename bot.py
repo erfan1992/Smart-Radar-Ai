@@ -1,4 +1,4 @@
-import os, json, sqlite3, logging, math
+import os, json, sqlite3, logging, math, io
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 
@@ -28,6 +28,7 @@ PIVOT_RIGHT = 2
 ATR_PERIOD = 14
 MIN_BARS = 100
 MIN_MODEL_SAMPLES = 100
+MODEL_MIN_CLASS_SAMPLES = 10
 
 def db():
     con = sqlite3.connect(DB_PATH)
@@ -53,6 +54,27 @@ def db():
     con.execute("""
         CREATE TABLE IF NOT EXISTS reports (
             report_date TEXT PRIMARY KEY
+        )
+    """)
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS model_runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            trained_at TEXT NOT NULL,
+            sample_count INTEGER NOT NULL,
+            train_count INTEGER NOT NULL,
+            validation_count INTEGER NOT NULL,
+            balanced_accuracy REAL,
+            status TEXT NOT NULL,
+            details TEXT
+        )
+    """)
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS model_artifacts (
+            model_name TEXT PRIMARY KEY,
+            created_at TEXT NOT NULL,
+            sample_count INTEGER NOT NULL,
+            balanced_accuracy REAL NOT NULL,
+            model_blob BLOB NOT NULL
         )
     """)
     con.commit()
@@ -343,7 +365,7 @@ def lightweight_learning_report(con):
     losses=sum(n for o,n in rows if o=="LOSS")
     return total,wins,losses,rows
 
-def send_daily_report_if_due(con):
+def send_daily_report_if_due(con, model_status="مدل هنوز ارزیابی نشده است."):
     today = datetime.now(timezone.utc).date().isoformat()
     sent = con.execute("SELECT 1 FROM reports WHERE report_date=?", (today,)).fetchone()
     if sent:
@@ -354,6 +376,10 @@ def send_daily_report_if_due(con):
         SELECT pattern, outcome, COUNT(*) FROM signals
         WHERE status='CLOSED' GROUP BY pattern, outcome ORDER BY pattern
     """).fetchall()
+    latest = con.execute("""
+        SELECT trained_at, sample_count, balanced_accuracy, status
+        FROM model_runs ORDER BY id DESC LIMIT 1
+    """).fetchone()
     lines = [
         "📊 <b>گزارش روزانه Smart Radar AI</b>",
         f"نتایج بسته‌شده: <b>{total}</b>",
@@ -361,46 +387,130 @@ def send_daily_report_if_due(con):
         f"ضررهای حدضرر: <b>{losses}</b>",
         f"نرخ برد بین برد/باخت‌های قطعی: <b>{rate:.1f}%</b>",
         "",
-        "<b>عملکرد الگوها:</b>"
+        "🧠 <b>وضعیت شبکه عصبی آزمایشی</b>",
+        html_escape(model_status),
     ]
+    if latest:
+        trained_at, sample_count, accuracy, status = latest
+        acc_text = f"{accuracy:.3f}" if accuracy is not None else "ثبت نشده"
+        lines.append(f"آخرین آموزش: {trained_at} | نمونه: {sample_count} | Balanced accuracy: {acc_text} | وضعیت: {html_escape(status)}")
+    lines.extend(["", "<b>عملکرد الگوها:</b>"])
     if by_pattern:
         for pattern, outcome, count in by_pattern:
             lines.append(f"• {pattern} | {outcome}: {count}")
     else:
         lines.append("هنوز نتیجه بسته‌شده‌ای برای گزارش وجود ندارد.")
     lines.extend(["", "این آمار تاریخی است و تضمین عملکرد آینده نیست."])
-    telegram_send("\n".join(lines))
-    con.execute("INSERT OR IGNORE INTO reports(report_date) VALUES(?)", (today,))
-    con.commit()
+    # Mark the report as sent only after Telegram confirms success.
+    if telegram_send("\n".join(lines)):
+        con.execute("INSERT OR IGNORE INTO reports(report_date) VALUES(?)", (today,))
+        con.commit()
+
+def html_escape(value):
+    import html
+    return html.escape(str(value))
 
 def maybe_train_light_model(con):
-    # Optional CPU-light model. It is deliberately inactive until enough real outcomes exist.
-    rows=con.execute("""SELECT features,outcome,signal_time FROM signals
-                        WHERE status='CLOSED' AND outcome IN ('WIN_2R','LOSS')
-                        ORDER BY signal_time""").fetchall()
-    if len(rows) < MIN_MODEL_SAMPLES:
-        return "مدل یادگیری هنوز غیرفعال است؛ داده نتیجه‌دار کافی نیست."
+    """Train a tiny MLP on confirmed outcomes; save it in SQLite, never use it for signals."""
+    rows = con.execute("""
+        SELECT features, outcome, signal_time FROM signals
+        WHERE status='CLOSED' AND outcome IN ('WIN_2R','LOSS')
+        ORDER BY signal_time, id
+    """).fetchall()
+    sample_count = len(rows)
+    if sample_count < MIN_MODEL_SAMPLES:
+        return f"در انتظار داده واقعی: {sample_count}/{MIN_MODEL_SAMPLES} نتیجه قطعی؛ مدل هنوز آموزش ندیده است."
+
+    today = datetime.now(timezone.utc).date().isoformat()
+    previous = con.execute("""
+        SELECT trained_at, sample_count, balanced_accuracy, status
+        FROM model_runs ORDER BY id DESC LIMIT 1
+    """).fetchone()
+    if previous and str(previous[0])[:10] == today:
+        score_text = f"{previous[2]:.3f}" if previous[2] is not None else "ناموجود"
+        return f"امروز قبلاً آموزش/ارزیابی شده؛ نمونه‌ها: {previous[1]}، balanced accuracy: {score_text}، وضعیت: {previous[3]}"
+
     try:
-        from sklearn.ensemble import RandomForestClassifier
+        import joblib
+        from sklearn.pipeline import Pipeline
+        from sklearn.preprocessing import StandardScaler
+        from sklearn.neural_network import MLPClassifier
         from sklearn.metrics import balanced_accuracy_score
-        X=[]; y=[]
-        for feat,label,_ in rows:
-            d=json.loads(feat)
-            X.append([d[k] for k in sorted(d)])
-            y.append(1 if label=="WIN_2R" else 0)
-        split=int(len(X)*0.8)
-        if split < 50 or len(X)-split < 20:
-            return "برای ارزیابی زمانی مستقل هنوز داده کافی نیست."
-        model=RandomForestClassifier(n_estimators=80,max_depth=4,min_samples_leaf=4,
-                                     random_state=42,n_jobs=1,class_weight="balanced")
-        model.fit(X[:split],y[:split])
-        pred=model.predict(X[split:])
-        score=balanced_accuracy_score(y[split:],pred)
-        if score < 0.55:
-            return f"مدل سبک آزمایش شد اما عملکرد آزمون مستقل کافی نبود (balanced accuracy={score:.2f})؛ در سیگنال‌دهی دخالت نمی‌کند."
-        return f"مدل سبک فعالِ آزمایشی؛ balanced accuracy آزمون زمانی={score:.2f}. این عدد تضمین سود نیست."
+
+        feature_names = sorted(json.loads(rows[0][0]).keys())
+        X, y = [], []
+        for feat, label, _ in rows:
+            values = json.loads(feat)
+            if any(k not in values or not np.isfinite(float(values[k])) for k in feature_names):
+                continue
+            X.append([float(values[k]) for k in feature_names])
+            y.append(1 if label == "WIN_2R" else 0)
+
+        if len(X) < MIN_MODEL_SAMPLES:
+            raise ValueError(f"فقط {len(X)} ردیف ویژگی معتبر باقی ماند.")
+
+        split = int(len(X) * 0.80)
+        X_train, X_test = X[:split], X[split:]
+        y_train, y_test = y[:split], y[split:]
+        if len(X_test) < 20:
+            raise ValueError("برای آزمون زمانی مستقل حداقل ۲۰ نمونه لازم است.")
+        if len(set(y_train)) < 2 or len(set(y_test)) < 2:
+            raise ValueError("هر دو کلاس برد و باخت باید در بخش آموزش و آزمون وجود داشته باشند.")
+        if min(y_train.count(0), y_train.count(1)) < MODEL_MIN_CLASS_SAMPLES:
+            raise ValueError("تعداد نمونه یکی از کلاس‌ها در بخش آموزش هنوز کافی نیست.")
+
+        model = Pipeline([
+            ("scale", StandardScaler()),
+            ("mlp", MLPClassifier(
+                hidden_layer_sizes=(16, 8), activation="relu", solver="adam",
+                alpha=0.001, learning_rate_init=0.001, max_iter=500,
+                early_stopping=False, random_state=42, tol=0.0005
+            ))
+        ])
+        model.fit(X_train, y_train)
+        predictions = model.predict(X_test)
+        score = float(balanced_accuracy_score(y_test, predictions))
+        buffer = io.BytesIO()
+        joblib.dump({"pipeline": model, "feature_names": feature_names}, buffer)
+        blob = buffer.getvalue()
+        trained_at = datetime.now(timezone.utc).isoformat()
+        status = "SHADOW_ONLY" if score >= 0.55 else "LOW_VALIDATION_SCORE_SHADOW_ONLY"
+        details = (
+            f"MLPClassifier آزمایشی؛ آموزش زمانی {len(X_train)} نمونه و آزمون مستقل {len(X_test)} نمونه؛ "
+            f"balanced accuracy={score:.3f}. مدل در سیگنال‌دهی استفاده نمی‌شود."
+        )
+        con.execute("""
+            INSERT INTO model_runs(trained_at,sample_count,train_count,validation_count,balanced_accuracy,status,details)
+            VALUES(?,?,?,?,?,?,?)
+        """, (trained_at, len(X), len(X_train), len(X_test), score, status, details))
+        con.execute("""
+            INSERT INTO model_artifacts(model_name,created_at,sample_count,balanced_accuracy,model_blob)
+            VALUES('shadow_mlp',?,?,?,?)
+            ON CONFLICT(model_name) DO UPDATE SET
+                created_at=excluded.created_at, sample_count=excluded.sample_count,
+                balanced_accuracy=excluded.balanced_accuracy, model_blob=excluded.model_blob
+        """, (trained_at, len(X), score, sqlite3.Binary(blob)))
+        con.commit()
+        log.info("Neural network training saved to SQLite: samples=%s accuracy=%.3f", len(X), score)
+        telegram_send(
+            "🧠 <b>گزارش آموزش شبکه عصبی Smart Radar</b>\n"
+            f"نمونه‌های واقعی: <b>{len(X)}</b>\n"
+            f"آموزش: <b>{len(X_train)}</b> | آزمون مستقل: <b>{len(X_test)}</b>\n"
+            f"Balanced accuracy: <b>{score:.3f}</b>\n"
+            f"وضعیت: <b>{status}</b>\n"
+            "مدل فقط در حالت آزمایشی ذخیره شده و هنوز در ساخت یا فیلتر سیگنال‌ها دخالت ندارد."
+        )
+        return details
     except Exception as exc:
-        return f"آموزش مدل اجرا نشد: {exc}"
+        trained_at = datetime.now(timezone.utc).isoformat()
+        detail = f"آموزش شبکه عصبی انجام نشد: {exc}"
+        con.execute("""
+            INSERT INTO model_runs(trained_at,sample_count,train_count,validation_count,balanced_accuracy,status,details)
+            VALUES(?,?,0,0,NULL,'TRAINING_SKIPPED',?)
+        """, (trained_at, sample_count, detail))
+        con.commit()
+        log.warning(detail)
+        return detail
 
 def main():
     con=db()
@@ -441,7 +551,7 @@ def main():
     model_status=maybe_train_light_model(con)
     log.info("Closed outcomes=%s | wins=%s | losses=%s | groups=%s",total,wins,losses,groups)
     log.info("Learning: %s",model_status)
-    send_daily_report_if_due(con)
+    send_daily_report_if_due(con, model_status)
     con.close()
 
 if __name__=="__main__":
